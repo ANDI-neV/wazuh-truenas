@@ -1,0 +1,29 @@
+# Everything is already named the way Wazuh expects. image/collector.py does that.
+name: decoder/truenas/0
+enabled: true
+metadata:
+  title: TrueNAS decoder
+  description: TrueNAS audit log and alerts, sent by the wazuh-truenas app
+  author: wazuh-truenas
+parents:
+  - decoder/core-wazuh-message/0
+check: string_eq($_tmp_json.module, "truenas")
+normalize:
+  - map:
+      - event.kind: event
+      - event.dataset: $_tmp_json.event.dataset
+      - event.id: $_tmp_json.event.id
+      - event.code: $_tmp_json.event.code
+      - event.start: $_tmp_json.event.start
+      - event.action: $_tmp_json.event.action
+      - event.category: array_append($_tmp_json.event.category)
+      - event.outcome: $_tmp_json.event.outcome
+      - event.severity: $_tmp_json.event.severity
+      - user.name: $_tmp_json.user
+      - user.target.name: $_tmp_json.target_user
+      - group.name: $_tmp_json.group
+      - source.ip: $_tmp_json.ip
+      - file.path: $_tmp_json.path
+      - message: $_tmp_json.message
+  - map:
+      - _tmp_json: delete()
