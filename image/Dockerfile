@@ -4,7 +4,7 @@ FROM wazuh/wazuh-agent:5.0.0
 
 # The Python metadata goes because the agent would report the packages in this
 # image as Python packages installed on the NAS.
-RUN dnf install -y python3 python3-websocket-client \
+RUN dnf install -y --nodocs --setopt=install_weak_deps=0 python3 python3-websocket-client \
  && dnf clean all \
  && rm -rf /usr/lib*/python3*/site-packages/*-info
 COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy

@@ -41,6 +41,7 @@ def smb(event, **data):
 
 
 OK = {"type": "NTSTATUS", "value_raw": 0, "value_parsed": "SUCCESS"}
+WRONG_PASSWORD = {"type": "NTSTATUS", "value_raw": 3221225578, "value_parsed": "NT_STATUS_WRONG_PASSWORD"}
 AUDIT = [
     login("root", False, "Bad username or password", address="203.0.113.7"),
     login("truenas_admin", True),
@@ -52,11 +53,10 @@ AUDIT = [
     method("app.start", "App: Starting jellyfin"),
     method("user.delete", "Delete user mallory", user="readonly", success=False),
     entry("MIDDLEWARE", "REBOOT", {"reason": "Kernel update"}),
-    smb("AUTHENTICATION", clientAccount="alice", remoteAddress="192.168.1.60", result=OK),
+    smb("AUTHENTICATION", clientAccount="alice", remoteAddress="192.168.1.60", result=WRONG_PASSWORD) | {"success": False},
     smb("RENAME", src_file={"path": "docs/a.txt"}, dst_file={"path": "docs/a.txt.locked"}, result=OK),
     smb("UNLINK", file={"path": "docs/b.txt", "type": "REGULAR", "name": "b.txt"}, result=OK),
 ]
-AUDIT[-3] |= {"success": False}
 for i, e in enumerate(AUDIT):
     e["message_timestamp"] = START + 60 + i // 3  # several per second
 
@@ -79,12 +79,11 @@ def handle(name, params):
     if name == "auth.login_with_api_key":
         return params[0] == "1-test"
     if name == "audit.query":
-        query = params[0]
-        assert len(query["services"]) == 1 and query["query-options"]["limit"]
-        field, operator, since = query["query-filters"][0]
-        assert (field, operator) == ("message_timestamp", ">=")
-        now = time.time()
-        return [e for e in AUDIT if e["service"] == query["services"][0] and since <= e["message_timestamp"] <= now]
+        query, options = params[0], params[0]["query-options"]
+        (_, _, since), (_, _, until) = query["query-filters"]
+        rows = [e for e in AUDIT if e["service"] in query["services"] and since <= e["message_timestamp"] < until]
+        rows.sort(key=lambda e: [e[field] for field in options["order_by"]])
+        return rows[options["offset"]:][:options["limit"]]
     if name == "alert.list":
         # The pool recovers after five minutes.
         return [UPDATE] + ([DEGRADED] if time.time() < START + 300 else [])
@@ -92,7 +91,8 @@ def handle(name, params):
         return [{"id": "x", "repo_tags": [t], "repo_digests": [d] if d else [], "dangling": False}
                 for t, d in IMAGES.items()]
     if name == "app.query":
-        return [{"name": "web", "state": "RUNNING", "active_workloads": {"images": list(IMAGES)}}]
+        # Apps list images as they were requested, not by their tags.
+        return [{"name": "web", "state": "RUNNING", "active_workloads": {"images": [f"docker.io/{i}" for i in IMAGES]}}]
     raise ValueError(name)
 
 

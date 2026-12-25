@@ -16,10 +16,13 @@ from datetime import datetime, timezone
 import websocket
 
 AGENT_SOCKET = "/var/ossec/queue/sockets/queue"
+AGENT_STATE = "/var/ossec/var/run/wazuh-agentd.state"
 DATA = os.environ.get("DATA_DIR", "/data")
 POLL_SECONDS = 60
 SCAN_SECONDS = 24 * 3600
 AUDIT_PAGE = 1000
+# TrueNAS writes audit entries with a short delay.
+AUDIT_DELAY = 10
 
 # Actions that Wazuh's own rules know. Everything else keeps its TrueNAS name.
 METHOD_ACTIONS = {
@@ -68,10 +71,24 @@ def save(name, value):
     os.replace(f"{path}.tmp", path)
 
 
+def connected():
+    try:
+        with open(AGENT_STATE) as f:
+            return "status='connected'" in f.read()
+    except FileNotFoundError:
+        return False
+
+
 def send(event):
-    """Hands an event to the agent, waiting while it starts or its queue is full."""
+    """Hands an event to the agent, waiting until it has a connection to Wazuh.
+
+    The agent confirms nothing, so the few events it holds when the connection
+    breaks can still get lost.
+    """
     message = b"1:truenas:" + json.dumps(event).encode()
     while True:
+        while not connected():
+            time.sleep(5)
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
                 s.connect(AGENT_SOCKET)
@@ -135,12 +152,16 @@ def audit_event(row):
         credentials = (data.get("credentials") or {}).get("credentials_data") or {}
         user = credentials.get("username") or data.get("clientAccount") or data.get("username") or user
         text = event["action"].replace("-", " ")
-        if data.get("error"):
-            text += f": {data['error']}"
+        reason = data.get("error") or (data.get("result") or {}).get("value_parsed")
+        if reason and not ok:
+            text += f": {reason}"
     elif kind == "METHOD_CALL":
         method = data["method"]
         event["code"] = method
         text = data.get("description") or method
+        if text.endswith(":"):
+            # TrueNAS 25.10 leaves out the details of "Service Control:".
+            text += "".join(f" {p}" for p in data["params"] if isinstance(p, str))
         action, event["category"] = METHOD_ACTIONS.get(method) or SUFFIX_ACTIONS.get(
             method.rsplit(".", 1)[-1], (method, "configuration")
         )
@@ -178,26 +199,27 @@ def audit_event(row):
 
 
 def forward_audit(api, service, state):
-    position = state.setdefault(service, {"since": int(time.time()), "seen": []})
+    """Sends the entries since the previous call. If it fails halfway, it starts over next time."""
+    until = int(time.time()) - AUDIT_DELAY
+    since, offset = state.get(service, until), 0
     while True:
         rows = api.call("audit.query", {
             "services": [service],
-            "query-filters": [["message_timestamp", ">=", position["since"]]],
-            "query-options": {"order_by": ["message_timestamp"], "limit": AUDIT_PAGE},
+            "query-filters": [["message_timestamp", ">=", since], ["message_timestamp", "<", until]],
+            "query-options": {"order_by": ["message_timestamp", "audit_id"], "offset": offset, "limit": AUDIT_PAGE},
         })
-        new = [r for r in rows if r["audit_id"] not in position["seen"]]
-        for row in new:
-            send(audit_event(row))
-        if new:
-            last = new[-1]["message_timestamp"]
-            position["seen"] = [r["audit_id"] for r in rows if r["message_timestamp"] == last]
-            position["since"] = last
-        elif len(rows) == AUDIT_PAGE:
-            # A full page within one second, all of it sent: step over it.
-            position["since"] += 1
-        save("audit", state)
+        for row in rows:
+            try:
+                event = audit_event(row)
+            except Exception as e:
+                log(f"skipped audit entry {row['audit_id']}, which has an unknown format: {e!r}")
+                continue
+            send(event)
         if len(rows) < AUDIT_PAGE:
-            return
+            break
+        offset += AUDIT_PAGE
+    state[service] = until
+    save("audit", state)
 
 
 def alert_event(alert, action):
@@ -232,14 +254,30 @@ def forward_alerts(api, state):
     return current
 
 
+def full_name(image):
+    """Docker's short name "nginx" stands for "docker.io/library/nginx:latest"."""
+    image = re.sub(r"^docker\.io/", "", image)
+    image = re.sub(r"^library/", "", image)
+    return image if ":" in image.rsplit("/", 1)[-1] else f"{image}:latest"
+
+
 def app_images(api):
-    """Maps each image an app runs to the exact version that is installed."""
+    """Maps each image that apps use to its digest, or to None if it is in no registry."""
     digests = {}
     for image in api.call("app.image.query"):
         for tag in image["repo_tags"]:
-            digests[tag] = (image["repo_digests"] or [None])[0]
-    names = {n for app in api.call("app.query") for n in app["active_workloads"]["images"]}
-    return {n: digests.get(n) or (n if "@sha256:" in n else None) for n in names}
+            digests[full_name(tag)] = (image["repo_digests"] or [None])[0]
+    before = load("apps", {})
+    # A stopped app lists no images, but still has the ones it ran before.
+    apps = {
+        app["name"]: [full_name(n) for n in app["active_workloads"]["images"]] or before.get(app["name"], [])
+        for app in api.call("app.query")
+    }
+    # This container is an app too, so an empty list means that Docker is not ready.
+    if not apps:
+        return None
+    save("apps", apps)
+    return {n: digests.get(n) or (n if "@sha256:" in n else None) for names in apps.values() for n in names}
 
 
 def vulnerability_event(image, kind, v):
@@ -313,7 +351,7 @@ def scan_apps(images):
         if image not in images:
             found = {}
         elif not images[image]:
-            log(f"cannot scan {image}: it was built on this machine and is in no registry")
+            log(f"cannot scan {image}: it did not come from a registry")
             continue
         else:
             try:
@@ -341,28 +379,31 @@ def main():
         while True:
             time.sleep(3600)
 
-    api = TrueNAS(os.environ["TRUENAS_URL"], api_key)
-    log("connected to the TrueNAS API")
     audit, alerts = load("audit", {}), load("alerts", {})
     scanner, next_scan = None, 0
     while True:
-        for service in ("MIDDLEWARE", "SMB"):
-            forward_audit(api, service, audit)
-        alerts = forward_alerts(api, alerts)
-        if time.time() >= next_scan and not (scanner and scanner.is_alive()):
-            next_scan = time.time() + SCAN_SECONDS
-            scanner = threading.Thread(target=scan_apps, args=(app_images(api),), daemon=True)
-            scanner.start()
-        time.sleep(POLL_SECONDS)
+        try:
+            api = TrueNAS(os.environ["TRUENAS_URL"], api_key)
+            log("connected to the TrueNAS API")
+            while True:
+                for service in ("MIDDLEWARE", "SMB"):
+                    forward_audit(api, service, audit)
+                alerts = forward_alerts(api, alerts)
+                if time.time() >= next_scan and not (scanner and scanner.is_alive()):
+                    images = app_images(api)
+                    if images is not None:
+                        next_scan = time.time() + SCAN_SECONDS
+                        scanner = threading.Thread(target=scan_apps, args=(images,), daemon=True)
+                        scanner.start()
+                time.sleep(POLL_SECONDS)
+        except PermissionError as e:
+            # Every attempt is a failed login in the audit log.
+            log(f"{e}, trying again in 10 minutes")
+            time.sleep(600)
+        except (OSError, RuntimeError, websocket.WebSocketException) as e:
+            log(f"the TrueNAS API failed ({e}), trying again in 30 seconds")
+            time.sleep(30)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except PermissionError as e:
-        # Every attempt is a failed login in the audit log.
-        log(f"{e}, trying again in 10 minutes")
-        time.sleep(600)
-    except (OSError, websocket.WebSocketException) as e:
-        # start.sh starts the script again.
-        log(f"no connection to the TrueNAS API ({e}), trying again in 30 seconds")
+    main()
