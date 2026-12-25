@@ -87,6 +87,11 @@ To run it on another machine, add the indexer's address, such as
 `https://wazuh.example.com:9200`, and put `WAZUH_CA=/path/to/root-ca.pem` in front of
 `python3`, so that the script can verify the server.
 
+**Updating Wazuh** within 5.x keeps the integration, because it is stored with Wazuh's
+other data. In Docker, never add `-v` to `docker compose down`: that deletes all of
+Wazuh's data. To check after an update, run the installer again. It reports that both
+parts are already installed, or adds what is missing.
+
 ## What Wazuh gets
 
 | Wazuh feature | Works | Source |
