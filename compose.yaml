@@ -6,21 +6,15 @@ services:
     environment:
       WAZUH_ENROLLMENT_TOKEN: "paste the enrollment token here"
       TRUENAS_API_KEY: "paste the API key here"
-      WAZUH_AGENT_NAME: truenas
     # Show the agent the NAS's processes, ports and network instead of its own.
     pid: host
     network_mode: host
-    # Not json-file, so that the agent does not collect its own output.
-    logging:
-      driver: local
     volumes:
-      - agent:/var/ossec/etc
-      - data:/data
-      - /usr/lib/os-release:/usr/lib/os-release:ro
-      - /var/lib/dpkg:/var/lib/dpkg:ro
-      - /var/log:/host/log:ro
+      - data:/var/ossec/etc
       - /etc:/host/etc:ro
-      - /mnt/.ix-apps/docker/containers:/host/containers:ro
+      - /usr/lib/os-release:/host/usr/lib/os-release:ro
+      - /var/lib/dpkg:/host/var/lib/dpkg:ro
+      - /var/log:/host/var/log:ro
+      - /mnt/.ix-apps/docker/containers:/host/mnt/.ix-apps/docker/containers:ro
 volumes:
-  agent:
   data:

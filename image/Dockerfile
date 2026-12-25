@@ -14,14 +14,17 @@ COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
 COPY ossec.conf /wazuh-config-mount/etc/ossec.conf
 COPY start.sh /entrypoint-scripts/truenas.sh
 COPY collector.py /truenas/collector.py
+COPY wazuh /wazuh
 
 # Wazuh's own responses would change this container instead of the NAS.
 RUN rm /var/ossec/active-response/bin/*
 COPY --chown=root:wazuh --chmod=750 disable-account.py /var/ossec/active-response/bin/disable-account
 
+LABEL org.opencontainers.image.source=https://github.com/ANDI-neV/wazuh-truenas
 # With `pid: host`, tini is not PID 1 and has to be told to reap orphans.
 ENV TINI_SUBREAPER=1 \
+    WAZUH_AGENT_NAME=truenas \
     TRUENAS_URL=wss://127.0.0.1/api/current \
     TRIVY_SEVERITY=HIGH,CRITICAL \
     TRIVY_IGNORE_UNFIXED=true
-VOLUME ["/var/ossec/etc", "/data"]
+VOLUME /var/ossec/etc

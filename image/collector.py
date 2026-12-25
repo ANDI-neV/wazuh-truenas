@@ -17,7 +17,10 @@ import websocket
 
 AGENT_SOCKET = "/var/ossec/queue/sockets/queue"
 AGENT_STATE = "/var/ossec/var/run/wazuh-agentd.state"
-DATA = os.environ.get("DATA_DIR", "/data")
+DATA = os.environ.get("DATA_DIR", "/var/ossec/etc/truenas")
+SYSLOG_ADDRESS = ("127.0.0.1", 5140)
+# <priority>1 time host program pid message-id data message
+SYSLOG_LINE = re.compile(r"<\d+>1 (\S+) (\S+) (\S+) (\S+) \S+ (?:-|\[.*?\]) (.*)", re.DOTALL)
 POLL_SECONDS = 60
 SCAN_SECONDS = 24 * 3600
 AUDIT_PAGE = 1000
@@ -85,7 +88,7 @@ def send(event):
     The agent confirms nothing, so the few events it holds when the connection
     breaks can still get lost.
     """
-    message = b"1:truenas:" + json.dumps(event).encode()
+    message = b"1:truenas:" + (event if isinstance(event, str) else json.dumps(event)).encode()
     while True:
         while not connected():
             time.sleep(5)
@@ -99,6 +102,24 @@ def send(event):
         except OSError as e:
             log(f"the agent is not accepting events ({e}), retrying")
             time.sleep(5)
+
+
+def syslog_line(line):
+    """Turns a line in the RFC 5424 format, which Wazuh cannot read, into one like in /var/log/syslog."""
+    try:
+        when, host, program, pid, message = SYSLOG_LINE.fullmatch(line).groups()
+        when = datetime.fromisoformat(when).strftime("%b %e %H:%M:%S")
+    except (AttributeError, ValueError):
+        return line
+    return f"{when} {host} {program}" + ("" if pid == "-" else f"[{pid}]") + f": {message}"
+
+
+def receive_syslog():
+    """Takes the system log from TrueNAS's syslog setting, for an app that cannot mount /var/log."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(SYSLOG_ADDRESS)
+        while True:
+            send(syslog_line(s.recv(65536).decode(errors="replace").strip()))
 
 
 def iso(seconds):
@@ -303,7 +324,7 @@ def vulnerability_event(image, kind, v):
                 },
             },
             "package": {
-                "name": v["package"],
+                "name": ", ".join(v["packages"]),
                 "version": v["installed"],
                 "type": v["type"],
                 "description": f"App image {image}",
@@ -327,7 +348,9 @@ def scan(reference):
     for result in json.loads(out.stdout).get("Results") or []:
         for v in result.get("Vulnerabilities") or []:
             scores = [s["V3Score"] for s in (v.get("CVSS") or {}).values() if s.get("V3Score")]
-            found[f"{v['VulnerabilityID']} {v['PkgName']}"] = {
+            # One program is often split into several packages with the same
+            # vulnerabilities. Report each vulnerability once.
+            entry = found.setdefault(v["VulnerabilityID"], {
                 "id": v["VulnerabilityID"],
                 "title": v.get("Title") or v.get("Description", "")[:500],
                 "severity": v["Severity"].capitalize(),
@@ -335,11 +358,13 @@ def scan(reference):
                 "url": v.get("PrimaryURL"),
                 "published": v.get("PublishedDate"),
                 "fixed": v.get("FixedVersion"),
-                "package": v["PkgName"],
+                "packages": [],
                 "installed": v["InstalledVersion"],
                 "type": result["Type"],
                 "detected": iso(time.time()),
-            }
+            })
+            if v["PkgName"] not in entry["packages"]:
+                entry["packages"].append(v["PkgName"])
     return found
 
 
@@ -373,12 +398,16 @@ def scan_apps(images):
 
 
 def main():
+    if not os.path.isdir("/host/var/log"):
+        log("waiting for the system log from TrueNAS's syslog setting at {}:{}".format(*SYSLOG_ADDRESS))
+        threading.Thread(target=receive_syslog, daemon=True).start()
     api_key = os.environ.get("TRUENAS_API_KEY")
     if not api_key:
         log("TRUENAS_API_KEY is not set: no audit log, alerts or app vulnerabilities")
         while True:
             time.sleep(3600)
 
+    os.makedirs(DATA, exist_ok=True)
     audit, alerts = load("audit", {}), load("alerts", {})
     scanner, next_scan = None, 0
     while True:

@@ -1,0 +1,30 @@
+name: Image
+# Builds and tests every change. A tag such as v5.0.0 also publishes the image.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t image image
+      - run: docker run --rm -v "$PWD/test:/test:ro" --entrypoint python3 image /test/test_collector.py
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          IMAGE: ghcr.io/andi-nev/wazuh-truenas
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          version=${GITHUB_REF_NAME#v}
+          # v5.0.0-2 also updates 5.0.0, so that TrueNAS offers the update.
+          for tag in "$version" "${version%%-*}"; do
+            docker tag image "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
